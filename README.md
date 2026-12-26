@@ -1,4 +1,22 @@
-# ramclean
+<div align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=0:0d1117,55:1e1b4b,100:7c3aed&height=200&section=header&text=ramclean&fontSize=54&fontColor=ffffff&fontAlignY=40&desc=Windows%20memory%20trimmer%20%C2%B7%20C%2B%2B20%20%C2%B7%20Win32&descAlignY=62&descSize=16&animation=fadeIn" alt="ramclean banner" />
+</div>
+
+<div align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&weight=600&size=20&pause=1000&color=A78BFA&center=true&vCenter=true&width=560&lines=Trim+working+sets.+Purge+standby.+Reset+the+cache.;C%2B%2B20+%C2%B7+Win32+%C2%B7+CLI+%2B+animated+GUI" alt="Typing animation" />
+</div>
+
+<div align="center">
+
+![C++20](https://img.shields.io/badge/C%2B%2B20-7c3aed?style=for-the-badge&logo=cplusplus&logoColor=white&labelColor=0d1117)
+![Win32](https://img.shields.io/badge/Win32-7c3aed?style=for-the-badge&logo=windows&logoColor=white&labelColor=0d1117)
+![CMake](https://img.shields.io/badge/CMake-22d3ee?style=for-the-badge&logo=cmake&logoColor=0d1117&labelColor=0d1117)
+![MinGW-w64](https://img.shields.io/badge/MinGW--w64-22d3ee?style=for-the-badge&labelColor=0d1117)
+![Windows](https://img.shields.io/badge/Windows-22d3ee?style=for-the-badge&logo=windows11&logoColor=0d1117&labelColor=0d1117)
+
+</div>
+
+---
 
 Windows memory trimmer in C++20, Win32 API only, static single-exe builds.
 Shared core in `memtrim.h`; two front ends:
@@ -9,6 +27,12 @@ Shared core in `memtrim.h`; two front ends:
 Both trim process working sets (`K32EmptyWorkingSet`), purge the standby list
 (`NtSetSystemInformation(SystemMemoryListInformation, MemoryPurgeStandbyList)`),
 and reset the system file cache (`SetSystemFileCacheSize(-1, -1, 0)`).
+
+## Why I built this
+
+Windows keeps cached pages and working sets around long after an app has finished with them, so the memory counter creeps toward full even when nothing heavy is running — and the built-in options don't give you a way to just ask for that memory back.
+
+I built ramclean to do the three things that genuinely free memory on Windows — trim working sets, purge the standby list and reset the file cache — in one small native tool with no dependencies and no background service. It started as a CLI and grew a small animated desktop card, plus a **Trim Roblox** button for the client I most often want to trim without closing it.
 
 ## Build
 
@@ -75,3 +99,7 @@ Exit code 0 when every requested pass succeeded, 1 if any failed, 2 on bad argum
 - PID enumeration grows the buffer until `EnumProcesses` returns a short count, capped at 65536 entries.
 - Roblox matching is case-insensitive on the executable name via a Toolhelp32 snapshot.
 - Reserved memory and pagefile are untouched; only resident/cached pages are released and fault back in on demand.
+
+<div align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=0:7c3aed,45:1e1b4b,100:0d1117&height=120&section=footer" alt="Footer wave" />
+</div>
