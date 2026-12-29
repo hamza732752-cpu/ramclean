@@ -13,10 +13,12 @@
 #include <dwmapi.h>
 #include <timeapi.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -40,6 +42,13 @@ constexpr UINT kFrameIntervalMs = 8; // animation pump cadence; raised timer res
 constexpr float kWindowCornerLogical = 14.0f;
 // Collapse factor for the minimize/restore motion (0.74 = shrinks to ~3/4 size).
 constexpr double kCollapseScale = 0.74;
+// A PID that was foreground this recently is skipped by trims too, so quick
+// alt-tabbing doesn't trim the app the user just left.
+constexpr ULONGLONG kForegroundGraceMs = 3000;
+// Posted by the clean worker thread when a clean pass finishes.
+constexpr UINT kMsgCleanDone = WM_APP + 1;
+// Registry settings schema version (bump when a key changes meaning).
+constexpr DWORD kSettingsVersion = 2;
 
 struct Rect {
     float x, y, w, h;
@@ -205,6 +214,12 @@ struct AppState {
     bool everCleaned = false;
     bool lastCleanFull = false;
 
+    // Background clean pass state (worker thread + UI thread handoff).
+    std::atomic<bool> cleaning{false};
+    DWORD lastForegroundPid = 0;
+    DWORD prevForegroundPid = 0;
+    ULONGLONG lastForegroundChangeMs = 0;
+
     std::wstring note;
     int hot = HotNone;
     int pressed = HotNone;
@@ -315,13 +330,7 @@ RectF ToRectF(const Rect& r) {
 }
 
 std::wstring FormatBytes(unsigned long long bytes) {
-    wchar_t buf[32];
-    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
-        std::swprintf(buf, 32, L"%.2f GB", static_cast<double>(bytes) / 1073741824.0);
-    } else {
-        std::swprintf(buf, 32, L"%.1f MB", static_cast<double>(bytes) / 1048576.0);
-    }
-    return buf;
+    return memtrim::FormatBytesWide(bytes);
 }
 
 std::wstring FormatGigabytes(unsigned long long bytes) {
@@ -610,41 +619,102 @@ void RefreshStats() {
     g.robloxCount = pids.size();
 }
 
-void DoClean(bool automatic) {
-    const memtrim::MemoryStats before = memtrim::ReadMemoryStats();
-    const memtrim::TrimResult ws = memtrim::TrimWorkingSets(false);
-    const long standbyStatus = automatic ? 0 : memtrim::PurgeStandbyList();
-    const DWORD cacheErr = automatic ? 0 : memtrim::TrimSystemFileCache();
-    const memtrim::MemoryStats after = memtrim::ReadMemoryStats();
+struct CleanOutcome {
+    bool automatic = false;
+    bool busy = false;
+    memtrim::MemoryStats before{};
+    memtrim::MemoryStats after{};
+    memtrim::TrimResult ws{};
+    long standbyStatus = 0;
+    DWORD cacheErr = 0;
+    ULONGLONG elapsedMs = 0;
+};
 
-    g.lastFreed = (before.valid && after.valid && before.usedBytes > after.usedBytes)
-                      ? before.usedBytes - after.usedBytes
+// Runs the trim passes off the UI thread and posts the result back. Auto-clean
+// only trims working sets (no standby purge / cache reset) so it stays gentle.
+void StartClean(bool automatic) {
+    if (g.cleaning.exchange(true)) {
+        if (!automatic) SetNote(L"Clean already running");
+        return;
+    }
+    const HWND hwnd = g.hwnd;
+    DWORD skipPrev = 0;
+    if (GetTickCount64() - g.lastForegroundChangeMs < kForegroundGraceMs) {
+        skipPrev = g.prevForegroundPid;
+    }
+    std::thread([automatic, skipPrev, hwnd]() {
+        CleanOutcome* out = new CleanOutcome();
+        out->automatic = automatic;
+        memtrim::TrimGate gate;
+        if (!gate.Acquire(0)) {
+            out->busy = true;
+            if (!PostMessageW(hwnd, kMsgCleanDone, 0, reinterpret_cast<LPARAM>(out))) delete out;
+            return;
+        }
+        const ULONGLONG t0 = GetTickCount64();
+        out->before = memtrim::ReadMemoryStats();
+        const DWORD skips[1] = {skipPrev};
+        out->ws = memtrim::TrimWorkingSets(false, skipPrev ? skips : nullptr,
+                                           skipPrev ? 1 : 0);
+        out->standbyStatus = automatic ? 0 : memtrim::PurgeStandbyList();
+        out->cacheErr = automatic ? 0 : memtrim::TrimSystemFileCache();
+        out->after = memtrim::ReadMemoryStats();
+        out->elapsedMs = GetTickCount64() - t0;
+        gate.Release();
+        if (!PostMessageW(hwnd, kMsgCleanDone, 0, reinterpret_cast<LPARAM>(out))) delete out;
+    }).detach();
+}
+
+void ApplyCleanOutcome(CleanOutcome& out) {
+    g.cleaning.store(false);
+    if (out.busy) {
+        SetNote(L"Another trim is already running");
+        return;
+    }
+    g.lastFreed = (out.before.valid && out.after.valid &&
+                   out.before.usedBytes > out.after.usedBytes)
+                      ? out.before.usedBytes - out.after.usedBytes
                       : 0;
     g.everCleaned = true;
     g.lastCleanTick = GetTickCount64();
     g_lastCleanFileTime = FileTimeNow();
-    g.lastCleanFull = ws.ok && standbyStatus == 0 && cacheErr == 0;
+    g.lastCleanFull = out.ws.ok && out.standbyStatus == 0 && out.cacheErr == 0;
 
-    std::wstring msg = automatic ? L"Auto-cleaned" : (g.lastCleanFull ? L"Cleaned" : L"Partial clean");
+    std::wstring msg = out.automatic ? L"Auto-cleaned"
+                                     : (g.lastCleanFull ? L"Cleaned" : L"Partial clean");
     if (g.lastFreed > 0) {
         msg += L" · freed " + FormatBytes(g.lastFreed);
     } else {
         msg += L" · no pages freed";
     }
+    msg += L" · " + std::to_wstring(out.elapsedMs) + L" ms";
+    if (!g.lastCleanFull && !out.automatic) msg += L" · run as admin";
     SetNote(msg);
     RefreshStats();
 }
 
 void DoTrimRoblox() {
+    if (g.cleaning.load()) {
+        SetNote(L"Clean already running");
+        return;
+    }
+    memtrim::TrimGate gate;
+    if (!gate.Acquire(0)) {
+        SetNote(L"Another trim is already running");
+        return;
+    }
     const memtrim::TrimResult r = memtrim::TrimProcessesByName(
         kRobloxNames, sizeof(kRobloxNames) / sizeof(kRobloxNames[0]));
+    gate.Release();
     if (r.enumerated == 0) {
         SetNote(L"No Roblox clients open");
     } else if (r.trimmed == r.enumerated) {
         SetNote(L"Trimmed " + std::to_wstring(r.trimmed) + (r.trimmed == 1 ? L" Roblox client" : L" Roblox clients"));
     } else {
-        SetNote(L"Trimmed " + std::to_wstring(r.trimmed) + L" of " +
-                std::to_wstring(r.enumerated) + L" Roblox clients");
+        std::wstring note = L"Trimmed " + std::to_wstring(r.trimmed) + L" of " +
+                            std::to_wstring(r.enumerated) + L" Roblox clients";
+        if (r.denied > 0) note += L" · " + std::to_wstring(r.denied) + L" access denied";
+        SetNote(note);
     }
     RefreshStats();
 }
@@ -674,8 +744,16 @@ constexpr wchar_t kRegKey[] = L"Software\\ramclean";
 void SaveSettings() {
     const DWORD on = g.autoClean ? 1 : 0;
     const DWORD limit = static_cast<DWORD>(g.threshold);
-    RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"AutoClean", REG_DWORD, &on, sizeof(on));
-    RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"Threshold", REG_DWORD, &limit, sizeof(limit));
+    const DWORD version = kSettingsVersion;
+    const LSTATUS r1 = RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"Version", REG_DWORD,
+                                       &version, sizeof(version));
+    const LSTATUS r2 = RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"AutoClean", REG_DWORD,
+                                       &on, sizeof(on));
+    const LSTATUS r3 = RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, L"Threshold", REG_DWORD,
+                                       &limit, sizeof(limit));
+    if (r1 != ERROR_SUCCESS || r2 != ERROR_SUCCESS || r3 != ERROR_SUCCESS) {
+        SetNote(L"Could not save settings");
+    }
 }
 
 void LoadSettings() {
@@ -704,20 +782,24 @@ void OnClick(int hot) {
         StartMinimize();
         break;
     case HotClean:
-        DoClean(false);
+        StartClean(false);
         break;
     case HotRoblox:
         DoTrimRoblox();
         break;
     case HotMinus:
         g.threshold = (g.threshold > 50) ? g.threshold - 5 : 50;
+        // Re-arm for the new threshold but keep the minimum-interval clock so a
+        // stepper click at high load can't fire a clean on the very next tick.
+        g.policy.Reset(GetTickCount64(), true);
         break;
     case HotPlus:
         g.threshold = (g.threshold < 95) ? g.threshold + 5 : 95;
+        g.policy.Reset(GetTickCount64(), true);
         break;
     case HotToggle:
         g.autoClean = !g.autoClean;
-        if (g.autoClean) g.policy = AutoCleanPolicy{}; // re-arm
+        if (g.autoClean) g.policy.Reset(GetTickCount64(), true); // re-arm, 60 s minimum
         SetNote(g.autoClean ? L"Auto-clean on" : L"Auto-clean off");
         break;
     default:
@@ -1174,9 +1256,18 @@ int HitTest(const POINT& pt) {
 void Tick() {
     RefreshStats();
 
-    if (g.autoClean && g.stats.valid &&
+    // Track foreground changes so trims can skip the just-left app too.
+    DWORD fg = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &fg);
+    if (fg != g.lastForegroundPid) {
+        g.prevForegroundPid = g.lastForegroundPid;
+        g.lastForegroundPid = fg;
+        g.lastForegroundChangeMs = GetTickCount64();
+    }
+
+    if (g.autoClean && !g.cleaning.load() && g.stats.valid &&
         g.policy.ShouldFire(g.stats.loadPercent, static_cast<unsigned>(g.threshold), GetTickCount64())) {
-        DoClean(true);
+        StartClean(true);
     }
     EnsureFrameTimer();
 }
@@ -1291,6 +1382,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         memtrim::EnablePrivileges();
         LoadSettings();
         RefreshStats();
+        GetWindowThreadProcessId(GetForegroundWindow(), &g.lastForegroundPid);
+        g.prevForegroundPid = g.lastForegroundPid;
+        g.lastForegroundChangeMs = GetTickCount64();
         SetTimer(hwnd, kTimerId, 1000, nullptr);
 
         // Taskbar / alt-tab icon; DPI-aware sizes.
@@ -1319,6 +1413,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             FrameTick();
         }
         return 0;
+    case kMsgCleanDone: {
+        CleanOutcome* out = reinterpret_cast<CleanOutcome*>(lParam);
+        if (out) {
+            ApplyCleanOutcome(*out);
+            delete out;
+        }
+        EnsureFrameTimer();
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        // Per-monitor DPI changed: rescale fonts and snap to the suggested rect.
+        const UINT newDpi = HIWORD(wParam);
+        if (newDpi != 0) {
+            g.scale = static_cast<float>(newDpi) / 96.0f;
+            DestroyFonts();
+            CreateFonts();
+            g.cacheValid = false;
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            EnsureFrameTimer();
+        }
+        return 0;
+    }
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {

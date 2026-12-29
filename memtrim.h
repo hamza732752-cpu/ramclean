@@ -14,6 +14,10 @@
 #include <tlhelp32.h>
 #include <wchar.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 #ifndef NT_SUCCESS
@@ -28,7 +32,7 @@ extern "C" NTSTATUS NTAPI NtSetSystemInformation(
 
 namespace memtrim {
 
-// SYSTEM_INFORMATION_CLASS::SystemMemoryListInformation on Win10/11.
+// SYSTEM_INFORMATION_CLASS::SystemMemoryListInformation on Win10/11 (x64).
 inline constexpr int kSystemMemoryListInformation = 80;
 // SYSTEM_MEMORY_LIST_COMMAND::MemoryPurgeStandbyList.
 inline constexpr int kMemoryPurgeStandbyList = 4;
@@ -42,10 +46,18 @@ struct MemoryStats {
     bool valid = false;
 };
 
+enum class TrimOutcome {
+    Trimmed,
+    AccessDenied,
+    OtherFailure,
+};
+
 struct TrimResult {
     size_t enumerated = 0;
     size_t trimmed = 0;
     size_t skipped = 0;
+    size_t denied = 0;   // subset of skipped: OpenProcess returned access denied
+    size_t failed = 0;   // subset of skipped: other failure
     bool ok = true;
 };
 
@@ -60,6 +72,24 @@ inline MemoryStats ReadMemoryStats() {
     out.loadPercent = ms.dwMemoryLoad;
     out.valid = true;
     return out;
+}
+
+inline std::wstring FormatBytesWide(unsigned long long bytes) {
+    wchar_t buf[32];
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        std::swprintf(buf, 32, L"%.2f GB", static_cast<double>(bytes) / 1073741824.0);
+    } else {
+        std::swprintf(buf, 32, L"%.1f MB", static_cast<double>(bytes) / 1048576.0);
+    }
+    return buf;
+}
+
+inline void FormatBytesAscii(unsigned long long bytes, char* buf, size_t bufLen) {
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, bufLen, "%.2f GB", static_cast<double>(bytes) / 1073741824.0);
+    } else {
+        std::snprintf(buf, bufLen, "%.1f MB", static_cast<double>(bytes) / 1048576.0);
+    }
 }
 
 inline bool EnablePrivilege(HANDLE token, const char* name) {
@@ -100,18 +130,71 @@ inline int EnablePrivileges() {
     return enabled;
 }
 
-inline bool TrimPid(DWORD pid) {
+// Process-wide gate so the CLI and the GUI can't run a trim pass at the same time.
+// Named mutex lives in the session namespace; a crashed holder is abandoned and
+// the next caller picks it up.
+class TrimGate {
+public:
+    TrimGate() = default;
+    ~TrimGate() { Release(); }
+    TrimGate(const TrimGate&) = delete;
+    TrimGate& operator=(const TrimGate&) = delete;
+
+    bool Acquire(DWORD timeoutMs = 0) {
+        if (acquired_) return true;
+        if (!mutex_) {
+            mutex_ = CreateMutexW(nullptr, FALSE, L"Local\\RamCleanTrim");
+            if (!mutex_) return false;
+        }
+        const DWORD r = WaitForSingleObject(mutex_, timeoutMs);
+        if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) {
+            acquired_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    void Release() {
+        if (mutex_) {
+            if (acquired_) ReleaseMutex(mutex_);
+            CloseHandle(mutex_);
+            mutex_ = nullptr;
+            acquired_ = false;
+        }
+    }
+
+private:
+    HANDLE mutex_ = nullptr;
+    bool acquired_ = false;
+};
+
+inline TrimOutcome TrimPidEx(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, FALSE, pid);
     if (!h) {
         h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     }
-    if (!h) return false;
+    if (!h) {
+        const DWORD err = GetLastError();
+        return (err == ERROR_ACCESS_DENIED) ? TrimOutcome::AccessDenied
+                                            : TrimOutcome::OtherFailure;
+    }
     const bool ok = K32EmptyWorkingSet(h) != FALSE;
+    const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(h);
-    return ok;
+    if (ok) return TrimOutcome::Trimmed;
+    return (err == ERROR_ACCESS_DENIED) ? TrimOutcome::AccessDenied
+                                        : TrimOutcome::OtherFailure;
 }
 
-inline TrimResult TrimWorkingSets(bool dryRun) {
+inline bool TrimPid(DWORD pid) {
+    return TrimPidEx(pid) == TrimOutcome::Trimmed;
+}
+
+// extraSkips: optional PIDs to leave untouched in addition to self + foreground
+// (the GUI passes the very-recently-foreground PID so alt-tabbing doesn't stutter).
+inline TrimResult TrimWorkingSets(bool dryRun,
+                                  const DWORD* extraSkips = nullptr,
+                                  size_t extraSkipCount = 0) {
     TrimResult result;
     std::vector<DWORD> pids(1024);
     for (;;) {
@@ -135,15 +218,29 @@ inline TrimResult TrimWorkingSets(bool dryRun) {
     GetWindowThreadProcessId(GetForegroundWindow(), &frontPid);
     const DWORD selfPid = GetCurrentProcessId();
 
+    auto isSkipped = [&](DWORD pid) {
+        if (pid == 0 || pid == 4) return true; // Idle and System
+        if (pid == selfPid || pid == frontPid) return true;
+        for (size_t i = 0; i < extraSkipCount; ++i) {
+            if (pid == extraSkips[i]) return true;
+        }
+        return false;
+    };
+
     for (const DWORD pid : pids) {
-        if (pid == 0 || pid == 4) continue; // Idle and System
-        if (pid == selfPid || pid == frontPid) continue;
+        if (isSkipped(pid)) continue;
         ++result.enumerated;
         if (dryRun) continue;
-        if (TrimPid(pid)) {
+        const TrimOutcome outcome = TrimPidEx(pid);
+        if (outcome == TrimOutcome::Trimmed) {
             ++result.trimmed;
         } else {
             ++result.skipped;
+            if (outcome == TrimOutcome::AccessDenied) {
+                ++result.denied;
+            } else {
+                ++result.failed;
+            }
         }
     }
     return result;
@@ -180,10 +277,16 @@ inline TrimResult TrimProcessesByName(const wchar_t* const* names, size_t nameCo
     for (const DWORD pid : pids) {
         if (pid == 0 || pid == 4) continue;
         ++result.enumerated;
-        if (TrimPid(pid)) {
+        const TrimOutcome outcome = TrimPidEx(pid);
+        if (outcome == TrimOutcome::Trimmed) {
             ++result.trimmed;
         } else {
             ++result.skipped;
+            if (outcome == TrimOutcome::AccessDenied) {
+                ++result.denied;
+            } else {
+                ++result.failed;
+            }
         }
     }
     return result;
@@ -197,7 +300,8 @@ inline long PurgeStandbyList() {
     return NT_SUCCESS(status) ? 0 : static_cast<long>(status);
 }
 
-// Returns 0 on success, otherwise the GetLastError() value.
+// Returns 0 on success, otherwise the Win32 error value (ERROR_ACCESS_DENIED=5 or
+// ERROR_PRIVILEGE_NOT_HELD=1314 when not elevated).
 inline DWORD TrimSystemFileCache() {
     SetLastError(ERROR_SUCCESS);
     if (!SetSystemFileCacheSize(static_cast<SIZE_T>(-1),
